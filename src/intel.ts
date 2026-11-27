@@ -1,6 +1,6 @@
 /** Intelligence data layer — WAF signatures, tech/CVE correlations, ports, fuzzers.
  *
- * Loads the JSON data files (sourced from airecon, MIT) and exposes lookup +
+ * Loads the JSON data files (MIT-licensed public datasets) and exposes lookup +
  * enrichment helpers. This is the enrichment data layer BlitzStrike previously
  * lacked.
  */
@@ -961,4 +961,169 @@ export function taxonomy(kind?: string, query?: string): Record<string, unknown>
     error: "unknown taxonomy kind",
     usage: "taxonomy(kind='web'|'api'|'cwe'|'asvs', query?)",
   };
+}
+
+// ---------------------------------------------------------------------------
+// Finding -> next-action knowledge base (ab-signals.json)
+// ---------------------------------------------------------------------------
+
+interface AbSignalClass {
+  class: string;
+  name: string;
+  cwe: string;
+  keywords: string[];
+  negative_keywords: string[];
+  proof_oracle: string;
+  test_vectors: string[];
+  negative_control: string;
+  followup: string[];
+  chain_with: string[];
+  kill_conditions: string[];
+}
+
+interface AbSignalsData {
+  classes: AbSignalClass[];
+}
+
+/** List every finding class in the ab-signals knowledge base. */
+export function listAbSignalClasses(): Record<string, unknown> {
+  const data = loadJson<AbSignalsData>("ab-signals");
+  if (!data) return { error: "ab-signals.json not found" };
+  return {
+    classes: data.classes.map((c) => ({ class: c.class, name: c.name, cwe: c.cwe, proof_oracle: c.proof_oracle })),
+  };
+}
+
+/** Look up the finding -> next-action entry for a vuln class (by id or keyword).
+ *  Returns: how to CONFIRM it (proof_oracle + test_vectors + negative_control),
+ *  what to suppress (negative_keywords), what to try NEXT (followup), what it
+ *  CHAINS into (chain_with), and when to STOP (kill_conditions). */
+export function abSignal(classOrKeyword: string): Record<string, unknown> {
+  const data = loadJson<AbSignalsData>("ab-signals");
+  if (!data) return { found: false, error: "ab-signals.json not found" };
+  const q = classOrKeyword.trim().toLowerCase();
+  if (!q) return { found: false, error: "pass a vuln class (sqli/xss/ssrf/idor/ssti/rce/...) or keyword" };
+  const hit = data.classes.find(
+    (c) => c.class.toLowerCase() === q || c.name.toLowerCase().includes(q) || c.keywords.some((k) => k.toLowerCase().includes(q) || q.includes(k.toLowerCase())),
+  );
+  if (hit) return { found: true, ...hit };
+  return { found: false, query: classOrKeyword, suggestions: data.classes.map((c) => c.class) };
+}
+
+// ---------------------------------------------------------------------------
+// CVE verify chains (cve-chains.json) — high-impact RCE/unauth CVEs
+// ---------------------------------------------------------------------------
+
+interface CveChainStep {
+  step: number;
+  action: string;
+  tool_hint: string;
+  success_criteria: string;
+  invariant_check: string;
+  negative_control: string;
+}
+
+interface CveChain {
+  cve: string[];
+  name: string;
+  product: string;
+  attack_type: string;
+  access: string;
+  cvss: number;
+  fingerprint: { signals: string[]; detect: string[] };
+  verify_chain: CveChainStep[];
+  proof_oracle: string;
+  impact: string;
+}
+
+interface CveChainsData {
+  chains: CveChain[];
+}
+
+/** List every curated high-impact CVE verify chain (summary form). */
+export function listCveChains(): Record<string, unknown> {
+  const data = loadJson<CveChainsData>("cve-chains");
+  if (!data) return { error: "cve-chains.json not found" };
+  return {
+    count: data.chains.length,
+    chains: data.chains.map((c) => ({ cve: c.cve, name: c.name, product: c.product, attack_type: c.attack_type, access: c.access, cvss: c.cvss, proof_oracle: c.proof_oracle })),
+  };
+}
+
+/** Look up a CVE's safe non-weaponized verify chain (by CVE id, name, or product).
+ *  Returns the fingerprint (how to detect the vulnerable version), the verify
+ *  chain (safe read-only proof steps), the proof oracle, and the negative control. */
+export function cveChain(cveId: string): Record<string, unknown> {
+  const data = loadJson<CveChainsData>("cve-chains");
+  if (!data) return { found: false, error: "cve-chains.json not found" };
+  const q = cveId.trim();
+  if (!q) return { found: false, error: "pass a CVE id (e.g. CVE-2021-44228), name, or product" };
+  const upper = q.toUpperCase();
+  const hit = data.chains.find((c) => c.cve.some((x) => x.toUpperCase() === upper));
+  if (hit) return { found: true, ...hit };
+  const lower = q.toLowerCase();
+  const byName = data.chains.find((c) => c.name.toLowerCase().includes(lower) || c.product.toLowerCase().includes(lower));
+  if (byName) return { found: true, matched_by: "name/product", ...byName };
+  return { found: false, query: cveId, suggestions: data.chains.map((c) => c.cve[0]) };
+}
+
+// ---------------------------------------------------------------------------
+// Live-verified app playbooks (app-playbooks.json) — lab-app vuln chains
+// ---------------------------------------------------------------------------
+
+interface AppPlaybookVuln {
+  vuln_class: string;
+  title: string;
+  endpoint: string;
+  access: string;
+  severity: string;
+  steps: string[];
+  proof_oracle: string;
+  expected_proof: string;
+  negative_control: string;
+}
+
+interface AppPlaybook {
+  id: string;
+  name: string;
+  type: string;
+  description: string;
+  vulns: AppPlaybookVuln[];
+}
+
+interface AppPlaybooksData {
+  apps: AppPlaybook[];
+}
+
+/** List every live-verified lab-app playbook (summary form). */
+export function listAppPlaybooks(): Record<string, unknown> {
+  const data = loadJson<AppPlaybooksData>("app-playbooks");
+  if (!data) return { error: "app-playbooks.json not found" };
+  return {
+    count: data.apps.length,
+    apps: data.apps.map((a) => ({ id: a.id, name: a.name, type: a.type, vuln_count: a.vulns.length, vuln_classes: a.vulns.map((v) => v.vuln_class) })),
+  };
+}
+
+/** Look up a live-verified lab-app playbook by app id/name, or by vuln class
+ *  (returns every app with that class + its verified chain). */
+export function appPlaybook(appOrClass: string): Record<string, unknown> {
+  const data = loadJson<AppPlaybooksData>("app-playbooks");
+  if (!data) return { found: false, error: "app-playbooks.json not found" };
+  const q = appOrClass.trim().toLowerCase();
+  if (!q) return { found: false, error: "pass an app id/name (vampi/dvga/nodegoat/dvwa/crapi/juice-shop) or a vuln class (idor/rce/sqli/...)" };
+  const app = data.apps.find(
+    (a) => a.id === q || a.name.toLowerCase() === q || a.name.toLowerCase().includes(q) || a.id.includes(q),
+  );
+  if (app) return { found: true, ...app };
+  const matching = data.apps.filter((a) => a.vulns.some((v) => v.vuln_class === q || v.vuln_class.includes(q)));
+  if (matching.length) {
+    return {
+      found: true,
+      matched_by: "vuln_class",
+      vuln_class: q,
+      apps: matching.map((a) => ({ id: a.id, name: a.name, type: a.type, vulns: a.vulns.filter((v) => v.vuln_class === q || v.vuln_class.includes(q)) })),
+    };
+  }
+  return { found: false, query: appOrClass, suggestions: data.apps.map((a) => a.id) };
 }

@@ -83,6 +83,12 @@ import {
   frameworkTricks as _frameworkTricks,
   resourceLookup as _resourceLookup,
   taxonomy as _taxonomy,
+  abSignal as _abSignal,
+  listAbSignalClasses as _listAbSignalClasses,
+  cveChain as _cveChain,
+  listCveChains as _listCveChains,
+  appPlaybook as _appPlaybook,
+  listAppPlaybooks as _listAppPlaybooks,
 } from "./intel.js";
 import { activeScan } from "./active.js";
 import { startEngagement as _startEngagement, setPhase as _setPhase, trackHypothesis as _trackHypothesis, engagementStatus as _engagementStatus } from "./engagement.js";
@@ -2624,6 +2630,22 @@ export function createServer(): McpServer {
   );
 
   server.registerTool(
+    "ab_signal",
+    {
+      title: "Finding → next-action knowledge base",
+      description:
+        "INTEL: return the deterministic finding→next-action entry for a vuln class (sqli/xss/ssrf/idor/ssti/rce/path_traversal/xxe/deserialization/csrf/jwt/open_redirect/auth_bypass/proto_pollution/nosql/crlf/file_upload): how to CONFIRM it (proof_oracle = differential/timing/oob + test_vectors + negative_control), what to suppress (negative_keywords), what to try NEXT (followup), what it CHAINS into (chain_with), and when to STOP (kill_conditions). Use right after you suspect or confirm a finding of that class — instead of reasoning 'what next' from scratch, one lookup gives confirm → chain → stop. Pass no arg to list all classes.",
+      inputSchema: {
+        cls: z.string().optional().describe("Vuln class id or keyword (e.g. 'sqli', 'xss', 'idor', 'command injection')."),
+      },
+    },
+    async ({ cls }) => {
+      if (!cls) return { content: [{ type: "text", text: JSON.stringify(_listAbSignalClasses()) }] };
+      return { content: [{ type: "text", text: JSON.stringify(_abSignal(cls)) }] };
+    },
+  );
+
+  server.registerTool(
     "framework_tricks",
     {
       title: "Framework-specific exploitation tricks",
@@ -2798,6 +2820,36 @@ export function createServer(): McpServer {
       const plan = buildPlan(true, mode ?? "bug-bounty", executedState);
       const guidance = computeGuidance(executedState, true);
       return { content: [{ type: "text", text: JSON.stringify({ target, mode: mode ?? "bug-bounty", plan, guidance }, null, 2) }] };
+    },
+  );
+
+  server.registerTool(
+    "compile_plan",
+    {
+      title: "Validate an LLM-proposed plan before execution",
+      description:
+        "ORCHESTRATION: the deterministic plan-compiler seam — pass the tasks you are about to execute (id, kind in discover/enumerate/test/exploit/verify/recover, target {url|host}, objective, optional vuln_class + depends_on), the allowed scope hosts, and the required vuln classes, and it REJECTS invalid tasks BEFORE anything runs: out-of-scope target, malformed/control-char host, duplicate (kind+target+objective), dangling dependency, dependency cycle, phase jump (exploit before a test on the same target, etc.), and coverage gaps (a required class with no task and no disposition). `valid` is true only when zero tasks are rejected AND every required class is covered or dispositioned. Run this after composing a plan and fix the rejected/missing entries before executing.",
+      inputSchema: {
+        tasks: z.array(z.object({
+          id: z.string(),
+          kind: z.enum(["discover", "enumerate", "test", "exploit", "verify", "recover"]),
+          target: z.object({ url: z.string().optional(), host: z.string().optional(), port: z.number().optional() }),
+          objective: z.string(),
+          vuln_class: z.string().optional(),
+          depends_on: z.array(z.string()).optional(),
+        })).describe("Ordered list of proposed tasks."),
+        allowed_hosts: z.array(z.string()).describe("In-scope hosts/domains (a host is in scope if it equals or is a subdomain of an entry; '*' allows all)."),
+        required_classes: z.array(z.string()).describe("Vuln classes that MUST be covered (coverage floor)."),
+        dispositions: z.array(z.object({
+          vuln_class: z.string(),
+          reason: z.enum(["not_applicable", "blocked_missing_auth", "blocked_missing_second_identity", "blocked_unreachable", "blocked_policy", "exhausted", "superseded"]),
+          note: z.string().optional(),
+        })).optional().describe("Typed reasons a required class is not tested (satisfies the coverage floor)."),
+      },
+    },
+    async ({ tasks, allowed_hosts, required_classes, dispositions }) => {
+      const result = _compilePlan({ tasks, scope: { allowed_hosts }, required_classes, dispositions });
+      return { content: [{ type: "text", text: JSON.stringify(result, null, 2) }] };
     },
   );
 
@@ -3539,6 +3591,26 @@ export function createServer(): McpServer {
           }),
         }],
       };
+    },
+  );
+
+  server.registerTool(
+    "favicon_hash",
+    {
+      title: "Favicon MMH3 hash (Shodan-style asset fingerprint)",
+      description:
+        "RECON: compute the Shodan-compatible MurmurHash3 (MMH3) fingerprint of a favicon (or any raw bytes) — the strongest pivoting signal for web assets: the SAME favicon hash means the SAME product/tech even across unrelated hosts. Pass base64/hex-encoded favicon bytes (or the response body to also get its SHA-256 for content dedup). Use to fingerprint a live target, dedup assets by body hash, and pivot to every host serving the same favicon.",
+      inputSchema: {
+        data: z.string().describe("Favicon bytes as base64 (default) or hex"),
+        encoding: z.enum(["base64", "hex"]).optional().describe("How `data` is encoded (default base64)"),
+        body: z.string().optional().describe("Optional response body — returns its SHA-256 for content-based asset dedup"),
+      },
+    },
+    async ({ data, encoding, body }) => {
+      const bytes = _decodeFavicon(data, encoding ?? "base64");
+      if (!bytes) return { content: [{ type: "text", text: JSON.stringify({ error: "invalid favicon data" }) }] };
+      const bundle = _fingerprintBundle(bytes, body ?? "");
+      return { content: [{ type: "text", text: JSON.stringify(bundle) }] };
     },
   );
 

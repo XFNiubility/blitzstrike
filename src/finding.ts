@@ -13,6 +13,7 @@
 import { Evidence, makeEvidence, type EvidenceType } from "./evidence.js";
 import { assertFindingInvariants } from "./invariants.js";
 import { recordAudit } from "./audit.js";
+import { listExchanges, groundTrafficEvidence } from "./traffic.js";
 
 // ---------------------------------------------------------------------------
 // Enums
@@ -97,6 +98,23 @@ export interface FindingChain {
   name?: string;
 }
 
+/** Whether a finding's (HTTP) evidence is grounded byte-for-byte in recorded
+ *  live traffic. `no_traffic` = nothing recorded (fail-open, no penalty);
+ *  `grounded` = at least one artifact found in the ledger; `ungrounded` =
+ *  traffic exists but NO artifact could be located (evidence not traceable). */
+export type FindingGrounding = "grounded" | "ungrounded" | "inconclusive" | "no_traffic";
+
+/** Evidence types that CAN be grounded against HTTP traffic. Source-code
+ *  evidence (source_location/source_symbol/data_flow/sink_location) cannot. */
+const HTTP_EVIDENCE_TYPES = new Set<EvidenceType>([
+  "request",
+  "response",
+  "baseline_comparison",
+  "validation_result",
+  "tool_output",
+  "chain_execution",
+]);
+
 export interface FindingTimestamps {
   created: string;
   updated: string;
@@ -116,6 +134,8 @@ export interface Finding {
   sink: FindingSink;
   validation: FindingValidation;
   evidence: Evidence[];
+  /** Whether the (HTTP) evidence is grounded in recorded live traffic. */
+  grounding?: FindingGrounding;
   chain: FindingChain;
   impact: Record<string, unknown>;
   remediation: Record<string, unknown>;
@@ -320,11 +340,32 @@ export function attachEvidence(finding: Finding, evidence: Evidence): Finding {
   };
 }
 
+/** Confidence penalty applied when HTTP evidence cannot be grounded in recorded
+ *  traffic (a fabrication risk). Drops the score below the "confirmed" level. */
+const GROUNDING_PENALTY = 0.2;
+
+/** Auto-ground a finding's HTTP evidence against the recorded traffic.
+ *  - no HTTP artifacts, or no traffic recorded -> "no_traffic" (fail-open)
+ *  - at least one artifact located in the ledger   -> "grounded"
+ *  - traffic exists but NO artifact located        -> "ungrounded"
+ *  Short (<12 char) artifacts are ignored (too small to be a meaningful quote). */
+export function groundFindingEvidence(evidence: Evidence[]): FindingGrounding {
+  const contents = evidence
+    .filter((e) => HTTP_EVIDENCE_TYPES.has(e.type))
+    .flatMap((e) => e.artifacts.map((a) => a.content))
+    .filter((c) => c.trim().length >= 12);
+  if (contents.length === 0) return "no_traffic";
+  if (listExchanges().length === 0) return "no_traffic";
+  return contents.some((c) => groundTrafficEvidence(c).grounded) ? "grounded" : "ungrounded";
+}
+
 /** Mark a hypothesis as confirmed with validation + evidence + recomputed confidence.
  *  A FAILED negative control (negative_control=false) drops confidence below the
  *  confirmed threshold — confirmation requires both a positive marker AND a
  *  clean negative control. Confirmation also REQUIRES evidence (hard invariant:
- *  a finding cannot be CONFIRMED without evidence). */
+ *  a finding cannot be CONFIRMED without evidence) and — when live traffic is
+ *  recorded — the evidence must be GROUNDED in it (ungrounded evidence takes a
+ *  confidence penalty so the level can never read "confirmed"). */
 export function confirmFinding(
   finding: Finding,
   opts: {
@@ -332,6 +373,9 @@ export function confirmFinding(
     negative_control?: boolean;
     baseline?: boolean;
     scope_allowed?: boolean;
+    /** Optional grounding verdict (from verify_evidence / traffic_evidence).
+     *  If omitted, the evidence is auto-grounded against the recorded traffic. */
+    grounding?: FindingGrounding;
   },
 ): Finding {
   if (opts.evidence.length === 0) {
@@ -340,7 +384,11 @@ export function confirmFinding(
   const evidence = opts.evidence.map((e) => makeEvidence(e));
   const negativeControl = opts.negative_control ?? true;
   const scopeAllowed = opts.scope_allowed ?? true;
-  const confidence = computeConfidence({
+
+  // Grounding gate — is the HTTP evidence traceable to real recorded traffic?
+  const grounding: FindingGrounding = opts.grounding ?? groundFindingEvidence(evidence);
+
+  let confidence = computeConfidence({
     static_analysis: true,
     data_flow: true,
     reachability: true,
@@ -348,6 +396,9 @@ export function confirmFinding(
     runtime_validation: true,
     negative_control: negativeControl,
   });
+  if (grounding === "ungrounded") {
+    confidence = Math.max(0, Math.round((confidence - GROUNDING_PENALTY) * 100) / 100);
+  }
   const level = confidenceLevel(confidence);
   // If the negative control failed, the finding is NOT confirmed — it stays a
   // high-confidence hypothesis (evidence is insufficient to call it confirmed).
@@ -357,6 +408,7 @@ export function confirmFinding(
     status,
     confidence,
     confidence_level: level,
+    grounding,
     validation: {
       performed: true,
       status: negativeControl ? "confirmed" : "unconfirmed",

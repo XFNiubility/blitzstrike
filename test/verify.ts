@@ -208,6 +208,31 @@ const ev2 = mkEv({
 });
 check("evidence sha256 integrity", verifyEvidence(ev2).ok === true && ev2.artifacts[0].sha256 === sha256(ev2.artifacts[0].content));
 check("evidence content redacted", ev2.artifacts[0].content.includes("[REDACTED]"), ev2.artifacts[0].content.slice(0, 50));
+
+// 14a. Evidence grounding — mechanical anti-hallucination (byte-exact quote)
+import { verifyEvidenceGrounding } from "../src/evidence-grounding.ts";
+const _gOut = "HTTP/1.1 200 OK\r\nSet-Cookie: session=abc123\r\n\r\nroot:x:0:0:root:/root:/bin/bash";
+check("grounding: exact contiguous quote -> grounded", (() => { const r = verifyEvidenceGrounding("root:x:0:0:root:/root:/bin/bash", _gOut); return r.verdict === "grounded" && r.method === "exact"; })(), "exact");
+check("grounding: crlf-normalized quote -> grounded", (() => { const r = verifyEvidenceGrounding("HTTP/1.1 200 OK\nSet-Cookie: session=abc123", _gOut); return r.verdict === "grounded" && r.method === "normalized"; })(), "normalized");
+check("grounding: ordered line-span -> grounded", (() => { const r = verifyEvidenceGrounding("Set-Cookie: session=abc123\nroot:x:0:0:root:/root:/bin/bash", _gOut); return r.verdict === "grounded" && r.method === "line-span"; })(), "line-span");
+check("grounding: scattered lines -> envelope (weak)", (() => { const r = verifyEvidenceGrounding("root:x:0:0:root:/root:/bin/bash\nSet-Cookie: session=abc123", _gOut); return r.verdict === "envelope" && r.method === "line-envelope"; })(), "envelope");
+check("grounding: fabricated quote -> ungrounded (reject)", (() => { const r = verifyEvidenceGrounding("root:x:0:0:root:/root:/bin/bash SECRET_FLAG{hacked}", _gOut); return r.verdict === "ungrounded" && r.grounded === false; })(), "reject");
+check("grounding: truncated output + not found -> inconclusive", (() => { const r = verifyEvidenceGrounding("definitely not in here", "partial output...", { truncated: true }); return r.verdict === "inconclusive"; })(), "truncated");
+check("grounding: cross-receipt lines -> grounded", (() => { const r = verifyEvidenceGrounding("Set-Cookie: session=abc123\nroot:x:0:0:root:/root:/bin/bash", ["Set-Cookie: session=abc123", "root:x:0:0:root:/root:/bin/bash"]); return r.verdict === "grounded" && r.method === "cross-receipt"; })(), "cross-receipt");
+check("grounding: empty evidence -> ungrounded", (() => { const r = verifyEvidenceGrounding("   ", _gOut); return r.verdict === "ungrounded"; })(), "empty");
+
+// 14b. Live traffic recorder — automatic byte-exact evidence ledger
+import { recordExchange, listExchanges, getExchange, clearTraffic, groundTrafficEvidence } from "../src/traffic.ts";
+clearTraffic();
+const _ex = recordExchange({ method: "POST", url: "https://target.com/api/login", request_headers: { Authorization: "Bearer secret-token-123", "Content-Type": "application/json" }, request_body: "password=supersecret123", status: 200, response_headers: { "Set-Cookie": "session=secret-cookie" }, response_body: "{\"ok\":true,\"role\":\"admin\"}" });
+check("traffic: redacts secrets in headers + body", !(_ex.request_headers?.Authorization ?? "").includes("secret-token-123") && !(_ex.request_body ?? "").includes("supersecret123") && !(_ex.response_headers?.["Set-Cookie"] ?? "").includes("secret-cookie"), JSON.stringify(_ex.request_headers));
+check("traffic: exchange is SHA-256 integrity-tagged", typeof _ex.sha256 === "string" && _ex.sha256.length === 64 && _ex.id === "TRAFFIC-000001", _ex.sha256.slice(0, 12));
+check("traffic: list + get + filter", listExchanges({ status: 200 }).length === 1 && getExchange("TRAFFIC-000001")?.id === "TRAFFIC-000001" && listExchanges({ method: "GET" }).length === 0, "list/get/filter");
+check("traffic: evidence grounded against recorded body", (() => { const r = groundTrafficEvidence("\"role\":\"admin\"", "TRAFFIC-000001"); return r.verdict === "grounded"; })(), "grounded");
+check("traffic: fabricated evidence ungrounded against recorded body", (() => { const r = groundTrafficEvidence("flag{not-real}", "TRAFFIC-000001"); return r.verdict === "ungrounded"; })(), "ungrounded");
+check("traffic: evidence grounded across all traffic without id", (() => { const r = groundTrafficEvidence("\"ok\":true"); return r.verdict === "grounded"; })(), "all-traffic");
+check("traffic: clear resets ledger", clearTraffic() === 1 && listExchanges().length === 0, "cleared");
+
 const conf = confirmFinding(f2, {
   baseline: true,
   negative_control: true,
@@ -489,6 +514,27 @@ const _g = _computeGuidance("select_chain", true);
 check("orchestration: guidance recommends strike_verify", _g.recommended_tool === "strike_verify", JSON.stringify(_g));
 check("orchestration: guidance exposes §34 fields", "state" in _g && "confidence" in _g && "blocking_reason" in _g && "required_evidence" in _g && "recommended_next_action" in _g && "recommended_tool" in _g, "guidance shape");
 check("orchestration: strike_verify gated without scope", _actionPermitted("strike_verify", false, "bug-bounty") === false && _actionPermitted("strike_verify", true, "bug-bounty") === true, "risk gate");
+
+// 17f2. Plan compiler — deterministic validation of an LLM-proposed plan
+import { compilePlan as _compilePlan } from "../src/plan-compiler.ts";
+const _scopeOk = { allowed_hosts: ["example.com"] };
+const _validTasks = [
+  { id: "t1", kind: "discover" as const, target: { url: "https://api.example.com" }, objective: "map surface", vuln_class: "rce" },
+  { id: "t2", kind: "enumerate" as const, target: { host: "api.example.com" }, objective: "list endpoints", depends_on: ["t1"] },
+  { id: "t3", kind: "test" as const, target: { host: "api.example.com" }, objective: "probe SSTI", vuln_class: "ssti", depends_on: ["t2"] },
+  { id: "t4", kind: "exploit" as const, target: { host: "api.example.com" }, objective: "reach exec", vuln_class: "rce", depends_on: ["t3"] },
+];
+check("plan-compiler: valid plan compiles (scope+phase+deps+coverage)", (() => { const r = _compilePlan({ tasks: _validTasks, scope: _scopeOk, required_classes: ["rce", "ssti"] }); return r.valid === true && r.rejected.length === 0 && r.coverage.missing.length === 0; })(), "valid");
+check("plan-compiler: out-of-scope target rejected", (() => { const r = _compilePlan({ tasks: [{ id: "x", kind: "discover", target: { host: "evil.com" }, objective: "o" }], scope: _scopeOk, required_classes: [] }); return r.rejected.some((t) => t.reason.includes("out-of-scope")); })(), "scope");
+check("plan-compiler: subdomain-of-scope accepted, lookalike rejected", (() => { const r1 = _compilePlan({ tasks: [{ id: "a", kind: "discover", target: { host: "sub.example.com" }, objective: "o" }], scope: _scopeOk, required_classes: [] }); const r2 = _compilePlan({ tasks: [{ id: "b", kind: "discover", target: { host: "example.com.evil.com" }, objective: "o" }], scope: _scopeOk, required_classes: [] }); return r1.valid === true && r2.rejected.some((t) => t.reason.includes("out-of-scope")); })(), "subdomain vs lookalike");
+check("plan-compiler: phase jump (exploit before test) rejected", (() => { const r = _compilePlan({ tasks: [{ id: "e", kind: "exploit", target: { host: "example.com" }, objective: "rce" }], scope: _scopeOk, required_classes: [] }); return r.rejected.some((t) => t.reason.includes("requires a prior test")); })(), "phase-jump");
+check("plan-compiler: dependency cycle rejected", (() => { const r = _compilePlan({ tasks: [{ id: "a", kind: "discover", target: { host: "example.com" }, objective: "o", depends_on: ["b"] }, { id: "b", kind: "discover", target: { host: "example.com" }, objective: "o2", depends_on: ["a"] }], scope: _scopeOk, required_classes: [] }); return r.rejected.some((t) => t.reason.includes("cycle")); })(), "cycle");
+check("plan-compiler: dangling dependency rejected", (() => { const r = _compilePlan({ tasks: [{ id: "a", kind: "discover", target: { host: "example.com" }, objective: "o", depends_on: ["ghost"] }], scope: _scopeOk, required_classes: [] }); return r.rejected.some((t) => t.reason.includes("dangling dependency")); })(), "dangling");
+check("plan-compiler: duplicate rejected", (() => { const r = _compilePlan({ tasks: [{ id: "a", kind: "test", target: { host: "example.com" }, objective: "probe x" }, { id: "b", kind: "test", target: { host: "example.com" }, objective: "probe x" }], scope: _scopeOk, required_classes: [] }); return r.rejected.some((t) => t.reason.includes("duplicate")); })(), "dup");
+check("plan-compiler: control-char host rejected", (() => { const r = _compilePlan({ tasks: [{ id: "a", kind: "discover", target: { host: "example.com\x00" }, objective: "o" }], scope: _scopeOk, required_classes: [] }); return r.rejected.some((t) => t.reason.includes("hygiene")); })(), "hygiene");
+check("plan-compiler: coverage gap reported", (() => { const r = _compilePlan({ tasks: [{ id: "a", kind: "discover", target: { host: "example.com" }, objective: "o", vuln_class: "rce" }], scope: _scopeOk, required_classes: ["rce", "sqli"] }); return r.valid === false && r.coverage.missing.includes("sqli"); })(), "coverage");
+check("plan-compiler: disposition satisfies coverage", (() => { const r = _compilePlan({ tasks: [{ id: "a", kind: "discover", target: { host: "example.com" }, objective: "o", vuln_class: "rce" }], scope: _scopeOk, required_classes: ["rce", "sqli"], dispositions: [{ vuln_class: "sqli", reason: "not_applicable", note: "no DB" }] }); return r.valid === true && r.coverage.dispositioned.includes("sqli"); })(), "disposition");
+check("plan-compiler: recover follows any prior task (not just test)", (() => { const r = _compilePlan({ tasks: [{ id: "d", kind: "discover", target: { host: "example.com" }, objective: "map" }, { id: "r", kind: "recover", target: { host: "example.com" }, objective: "recover d", depends_on: ["d"] }], scope: _scopeOk, required_classes: [] }); return r.valid === true && r.rejected.length === 0; })(), "recover-after-discover");
 
 // 17g. Phase 8 — Production hardening (cache / SARIF / release / dependency)
 import { withCache, cacheStats, cacheKey, clearCache } from "../src/cache.ts";

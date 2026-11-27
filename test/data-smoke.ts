@@ -8,7 +8,9 @@ import {
   listPayloadCategories, payloadLookup, listAttackVectors, techniqueLookup,
   frameworkTricks, resourceLookup, taxonomy, bypassLookup, chainLinks,
   retryGuidance, modelFallback, detectWaf, techCorrelation, cveCorrelation,
-  portCorrelation, intelSummary, orchestration,
+  portCorrelation, intelSummary, orchestration, abSignal, listAbSignalClasses,
+  listCveChains, cveChain,
+  listAppPlaybooks, appPlaybook,
 } from "../src/intel.ts";
 
 const results: Array<[string, boolean, string]> = [];
