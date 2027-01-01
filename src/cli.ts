@@ -5,7 +5,8 @@
  *          config to each one (Claude, Cursor, OpenCode, Codex, Hermes,
  *          Gemini, Windsurf, Copilot, Cline) — each in its native format.
  */
-import { readFileSync, existsSync, writeFileSync, mkdirSync } from "node:fs";
+import { readFileSync, existsSync, writeFileSync, mkdirSync, statSync } from "node:fs";
+import { listCheckpoints } from "./checkpoint.js";
 import { join, dirname } from "node:path";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -48,6 +49,39 @@ export async function runDoctor(): Promise<void> {
     detail: bunOk ? `node ${process.version}` : "neither bun nor node found",
     fix: bunOk ? undefined : "install bun: curl -fsSL https://bun.sh/install | bash",
   });
+
+  // State directory hygiene (mode 0700): a world-readable state dir leaks
+  // findings/evidence/journal to other local users.
+  const stateDir = process.env.BLITZSTRIKE_HOME ?? join(homedir(), ".blitzstrike");
+  try {
+    if (existsSync(stateDir)) {
+      const mode = statSync(stateDir).mode & 0o777;
+      const open = (mode & 0o077) !== 0;
+      issues.push({
+        name: "State directory permissions",
+        status: open ? "warn" : "ok",
+        detail: `${stateDir} mode 0${mode.toString(8)}`,
+        fix: open ? `chmod 700 ${stateDir}` : undefined,
+      });
+    } else {
+      issues.push({ name: "State directory permissions", status: "ok", detail: `${stateDir} not created yet` });
+    }
+  } catch (err) {
+    issues.push({ name: "State directory permissions", status: "warn", detail: `could not stat ${stateDir}: ${String(err)}` });
+  }
+
+  // Engagement checkpoints (resume state) — surface how many are on disk.
+  try {
+    const cps = listCheckpoints();
+    const open = cps.filter((c) => c.phase !== "complete").length;
+    issues.push({
+      name: "Engagement checkpoints",
+      status: "ok",
+      detail: cps.length === 0 ? "none" : `${cps.length} on disk, ${open} resumable (${cps.slice(0, 3).map((c) => `${c.target} [${c.phase}]`).join("; ")}${cps.length > 3 ? "; …" : ""})`,
+    });
+  } catch {
+    issues.push({ name: "Engagement checkpoints", status: "ok", detail: "unavailable" });
+  }
 
   const { total, installed, missing } = installedCount();
   const ratio = installed.length / total;

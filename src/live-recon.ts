@@ -80,24 +80,34 @@ export interface CrawlResult {
 }
 
 export function crawlLinks(base: string, body: string): { links: string[]; scripts: string[] } {
-  const links: string[] = [];
-  const scripts: string[] = [];
+  const links = new Set<string>();
+  const scripts = new Set<string>();
+  const origin = base.replace(/\/+$/, "") + "/";
+  // Resolve with the URL parser: protocol-relative ("//host/…"), root-relative
+  // ("/x") and relative ("x") all resolve correctly (a manual base + "/" join
+  // produced https://host//host/… for protocol-relative URLs).
+  const resolve = (raw: string): string | null => {
+    try {
+      const abs = new URL(raw.trim(), origin);
+      if (abs.protocol !== "http:" && abs.protocol !== "https:") return null;
+      abs.hash = "";
+      return abs.toString();
+    } catch {
+      return null;
+    }
+  };
   const hrefRe = /<a[^>]+href=["']([^"'#]+)["']/gi;
   const scriptRe = /<script[^>]+src=["']([^"'#]+)["']/gi;
   let m;
   while ((m = hrefRe.exec(body)) !== null) {
-    let u = m[1];
-    if (u.startsWith("/")) u = base + u;
-    else if (!/^https?:\/\//i.test(u)) u = base + "/" + u;
-    links.push(u);
+    const u = resolve(m[1]);
+    if (u) links.add(u);
   }
   while ((m = scriptRe.exec(body)) !== null) {
-    let u = m[1];
-    if (u.startsWith("/")) u = base + u;
-    else if (!/^https?:\/\//i.test(u)) u = base + "/" + u;
-    scripts.push(u);
+    const u = resolve(m[1]);
+    if (u) scripts.add(u);
   }
-  return { links, scripts };
+  return { links: [...links], scripts: [...scripts] };
 }
 
 export async function fetchRobotsAndSitemap(base: string): Promise<{ robots: string[]; sitemap: string[] }> {
@@ -188,7 +198,7 @@ export async function waybackUrls(domain: string): Promise<{ urls: string[]; sou
   try {
     const controller = new AbortController();
     const t = setTimeout(() => controller.abort(), 25000);
-    const res = await fetch(url, { signal: controller.signal, redirect: "manual" });
+    const res = await safeFetch(url, { signal: controller.signal, redirect: "manual" });
     const body = await res.text();
     clearTimeout(t);
     if (body.startsWith("[[")) {
@@ -284,14 +294,44 @@ export async function discoverApi(base: string): Promise<Array<{ path: string; s
   const settled = await Promise.allSettled(API_PATHS.map(async (p) => {
     const r = await httpGet(`${base}${p}`);
     // 200-299 = exposed; 401/403 = present but auth-gated; 404/0 = absent (skip).
-    if (r.status >= 200 && r.status < 400) {
-      return { path: p, status: r.status, body_size: r.body.length };
-    }
-    return null;
+    if (!(r.status >= 200 && r.status < 400)) return null;
+    // An SPA catch-all answers EVERY path with index.html (200 text/html) —
+    // that is not an exposed /swagger.json or /graphql endpoint.
+    const ct = (r.headers["content-type"] ?? r.headers["Content-Type"] ?? "").toLowerCase();
+    const html = ct.includes("text/html") || /^\s*<(?:!doctype html|html|head|body)/i.test(r.body);
+    if (html) return null;
+    return { path: p, status: r.status, body_size: r.body.length };
   }));
   const out: Array<{ path: string; status: number; body_size: number }> = [];
   for (const r of settled) if (r.status === "fulfilled" && r.value) out.push(r.value);
   return out;
+}
+
+/** Mine API-ish path literals out of JavaScript bundles ("rest/user/login",
+ *  "/api/Users", "api/Products/{id}") — SPAs hide their entire API surface in
+ *  main.js, which a link crawler never sees. */
+export function mineApiPaths(scriptBodies: string[]): string[] {
+  const out = new Set<string>();
+  const re = /["'`](\/)?((?:api|rest|graphql|auth|oauth|users?|products?|orders?|admin|login|register|basket|challenges|feedbacks?|security|profile|upload|files?|search)(?:\/[A-Za-z0-9_{}$:-]+)+)/gi;
+  for (const body of scriptBodies) {
+    if (!body) continue;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(body)) !== null) {
+      const path = "/" + m[2].replace(/\/+$/, "");
+      if (path.length >= 5 && path.length <= 120) out.add(path);
+      if (out.size >= 80) break;
+    }
+  }
+  return [...out].slice(0, 40);
+}
+
+/** Target health from the first response: an unreachable or 5xx target makes
+ *  every recon/sweep conclusion unreliable (results must not be read as "no
+ *  findings"). */
+export function classifyTargetHealth(status: number): { status: number; state: "ok" | "down" | "error"; note: string } {
+  if (status === 0) return { status, state: "down", note: "target did not answer — recon/sweep results are unreliable; retry the engagement when it recovers" };
+  if (status >= 500) return { status, state: "error", note: `target answered HTTP ${status} — recon/sweep results are incomplete; do NOT report "no findings"; retry when the app recovers` };
+  return { status, state: "ok", note: "" };
 }
 
 // ---------------------------------------------------------------------------
@@ -322,6 +362,30 @@ export function extractVersion(headers: Record<string, string>, body: string): A
   const powered = headers["x-powered-by"] ?? "";
   if (powered && !out.some((o) => powered.includes(o.product))) {
     out.push({ product: powered.split("/")[0].toLowerCase(), version: powered.split("/")[1] ?? "unknown", evidence: powered });
+  }
+  const add = (product: string, version: string, evidence: string): void => {
+    const p = product.toLowerCase().trim();
+    if (!p || !version || out.some((o) => o.product === p)) return;
+    out.push({ product: p, version, evidence });
+  };
+  // Other generator metas: WooCommerce 11.3.2, Elementor 4.4.3; features: …
+  const genRe = /<meta[^>]+name=["']generator["'][^>]+content=["']([^"']+)["']/gi;
+  let gm: RegExpExecArray | null;
+  while ((gm = genRe.exec(body)) !== null) {
+    const val = gm[1];
+    if (/^powered by\b/i.test(val)) continue;
+    const nv = /^([A-Za-z][A-Za-z0-9 ._-]*?)\s+([0-9][0-9.]*[0-9]|[0-9])(?:\b|;)/.exec(val);
+    if (nv) add(nv[1].trim().replace(/\s+/g, "-"), nv[2], `meta generator: ${val.slice(0, 80)}`);
+  }
+  // "Powered by Slider Revolution 6.8.2" / "Slider Revolution 6.7.40" banners
+  const poweredRe = /\b(?:Powered by\s+)?(Slider Revolution|Revolution Slider|Elementor|WooCommerce)\s+([0-9][0-9.]*[0-9]|[0-9])\b/gi;
+  while ((gm = poweredRe.exec(body)) !== null) {
+    add(gm[1].replace(/\s+/g, "-"), gm[2], `banner: ${gm[0].slice(0, 80)}`);
+  }
+  // WordPress plugin/theme assets: /wp-content/plugins/<slug>/…?ver=X (themes too)
+  const assetRe = /\/wp-content\/(plugins|themes)\/([a-z0-9][a-z0-9._-]*)\/[^"'\s<>]*?\?ver=([0-9]+(?:\.[0-9]+)+)/gi;
+  while ((gm = assetRe.exec(body)) !== null) {
+    add(gm[2], gm[3], `asset URL: ${gm[1]}/${gm[2].toLowerCase()}?ver=${gm[3]}`);
   }
   return out;
 }
@@ -415,6 +479,7 @@ export interface LiveReconResult {
   dns_findings: Array<{ host: string; ips: string[] }>;
   wayback_urls: string[];
   api_endpoints: Array<{ path: string; status: number }>;
+  target_health: { status: number; state: "ok" | "down" | "error"; note: string };
   open_ports: Array<{ port: number; service: string }>;
   intel: Record<string, unknown>;
   next_steps: string[];
@@ -468,6 +533,24 @@ export async function liveRecon(target: string, includeActive = false): Promise<
   const dnsFindings = dnsRes.found;
   const wayback = waybackRes.urls;
   const apiEndpoints = apiRes.map(({ path, status }) => ({ path, status }));
+  // JS-bundle mining: SPAs expose their API routes in main.js, not in <a href>.
+  const sameOriginScripts = scripts
+    .filter((u) => {
+      try {
+        return new URL(u).hostname === host;
+      } catch {
+        return false;
+      }
+    })
+    .slice(0, 6);
+  const scriptBodies: string[] = [];
+  for (const su of sameOriginScripts) {
+    const r = await httpGet(su);
+    if (r.status === 200 && r.body.length <= 800000) scriptBodies.push(r.body);
+  }
+  for (const apiPath of mineApiPaths(scriptBodies)) {
+    if (!apiEndpoints.some((e) => e.path === apiPath)) apiEndpoints.push({ path: apiPath, status: 0 });
+  }
 
   // Origin-exposure flag — a subdomain resolving to a non-CDN IP (not Cloudflare/
   // CloudFront/Fastly) is a candidate for direct-to-origin bypass (WAF evaporates).
@@ -487,12 +570,16 @@ export async function liveRecon(target: string, includeActive = false): Promise<
 
   // 9. next_steps
   const nextSteps: string[] = [];
+  const targetHealth = classifyTargetHealth(root.status);
+  if (targetHealth.state !== "ok") nextSteps.push(`TARGET UNHEALTHY: ${targetHealth.note}.`);
   if (waf.detected) nextSteps.push(`WAF detected (${waf.wafs?.map((w) => w.waf).join(", ")}) — consult detect_waf + WAF bypass playbook before exploitation.`);
   for (const t of techs) {
     const c = techCorrelation(t);
     if (c.found) nextSteps.push(`Tech '${t}' maps to known vuln classes — read tech_correlation('${t}') and fetch nuclei templates with template_lookup('${t}').`);
   }
-  for (const v of versions) {
+  const CORE_PRODUCTS = /^(nginx|apache|microsoft-iis|openresty|litespeed|caddy|php|wordpress|joomla|drupal|express|node|aspnet)$/i;
+  const pluginVersions = versions.filter((v) => !CORE_PRODUCTS.test(v.product));
+  for (const v of versions.filter((v) => CORE_PRODUCTS.test(v.product))) {
     nextSteps.push(`Version ${v.product}/${v.version} detected — check cve_correlation + nvd_lookup for known CVEs affecting ${v.product} ${v.version}.`);
   }
   if (suggestedCves.length > 0) {
@@ -529,6 +616,7 @@ export async function liveRecon(target: string, includeActive = false): Promise<
     dns_findings: dnsFindings,
     wayback_urls: wayback,
     api_endpoints: apiEndpoints,
+    target_health: targetHealth,
     open_ports: openPorts,
     intel,
     next_steps: nextSteps,

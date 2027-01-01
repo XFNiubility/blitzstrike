@@ -20,6 +20,7 @@
  * Every response is captured as a redacted, SHA-256-tagged evidence artifact.
  */
 import { redactSecrets, sha256, type MakeEvidenceInput } from "./evidence.js";
+import { safeFetch } from "./safefetch.js";
 import { confirmFinding, rejectFinding, transition, type Finding, type FindingStatus } from "./finding.js";
 import { scanSinks, detectSourceLeak, type SinkHit } from "./sinks.js";
 import { researchHeaders } from "./http.js";
@@ -36,7 +37,7 @@ async function httpRequest(url: string, method: "GET" | "POST", data?: string, h
   const controller = new AbortController();
   const t = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
+    const res = await safeFetch(url, {
       method,
       body: method === "POST" ? data : undefined,
       headers: { "User-Agent": "blitzstrike/1.0", ...researchHeaders(), ...(headers ?? {}) },
@@ -126,6 +127,8 @@ export interface StrikeVerdict {
   reason: string;
   evidence: MakeEvidenceInput[];
   leaked_sinks?: SinkHit[];
+  /** PII / credential-like values found in the target responses (not in what we sent). */
+  response_leaks?: { pii: PersonalDataHit[]; secrets: SecretHit[] };
 }
 
 /** Run baseline + marker + control, and produce a deterministic verdict. */
@@ -145,7 +148,16 @@ export async function strikeVerify(input: StrikeVerifyInput): Promise<StrikeVerd
   const markerResp = await httpRequest(markerTarget, method, input.data, input.headers, timeoutMs);
   const controlResp = await httpRequest(controlTarget, method, input.data, input.headers, timeoutMs);
 
+  const sentText = [baselineTarget, markerTarget, controlTarget, input.data ?? "", marker, control].join("\n");
+  const scanLeaks = (bodies: string[]): { pii: PersonalDataHit[]; secrets: SecretHit[] } | undefined => {
+    const joined = bodies.join("\n");
+    const pii = findPersonalData(joined, sentText);
+    const secrets = findSecrets(joined, sentText);
+    return pii.length || secrets.length ? { pii, secrets } : undefined;
+  };
+
   if (baseline.status === 0 || markerResp.status === 0) {
+    const leaks = scanLeaks([baseline.body, markerResp.body, controlResp.body]);
     return {
       status: "blocked",
       marker_reflected: false,
@@ -155,11 +167,12 @@ export async function strikeVerify(input: StrikeVerifyInput): Promise<StrikeVerd
       control_response: { status: controlResp.status, body_preview: redactSecrets(controlResp.body.slice(0, 400)), body_hash: sha256(controlResp.body) },
       reason: "request failed or target unreachable — cannot validate",
       evidence: [],
+      ...(leaks ? { response_leaks: leaks } : {}),
     };
   }
 
-  let markerReflected = markerResp.body.includes(marker);
-  let controlReflected = controlResp.body.includes(control);
+  let markerReflected = canaryMatches(marker, markerResp.body);
+  let controlReflected = canaryMatches(control, controlResp.body);
 
   // WAF bypass — when the marker is blocked by a WAF (block page / 403/406),
   // try evasion variants (double-encode, case, entity, comment, separator, null
@@ -170,7 +183,7 @@ export async function strikeVerify(input: StrikeVerifyInput): Promise<StrikeVerd
     for (const v of bypassVariants(marker)) {
       const byTarget = inject(baseUrl, v.value, param);
       const byResp = await httpRequest(byTarget, method, input.data, input.headers, timeoutMs);
-      if (byResp.body.includes(marker)) {
+      if (canaryMatches(marker, byResp.body)) {
         markerReflected = true;
         bypass = v.technique;
         break;
@@ -232,6 +245,7 @@ export async function strikeVerify(input: StrikeVerifyInput): Promise<StrikeVerd
     }
   }
 
+  const leaks = scanLeaks([baseline.body, markerResp.body, controlResp.body]);
   return {
     status,
     marker_reflected: markerReflected,
@@ -241,6 +255,7 @@ export async function strikeVerify(input: StrikeVerifyInput): Promise<StrikeVerd
     marker_response: { status: markerResp.status, body_preview: redactSecrets(markerResp.body.slice(0, 400)), body_hash: sha256(markerResp.body) },
     control_response: { status: controlResp.status, body_preview: redactSecrets(controlResp.body.slice(0, 400)), body_hash: sha256(controlResp.body) },
     leaked_sinks: leakedSinks.length ? leakedSinks : undefined,
+    ...(leaks ? { response_leaks: leaks } : {}),
     reason,
     evidence,
   };
@@ -337,24 +352,50 @@ export function resolveFinding(finding: Finding, verdict: StrikeVerdict): Findin
   if (f.status === "hypothesis") {
     f = transition(f, "validating");
   }
+  const ev = verdictEvidence(verdict);
   switch (verdict.status) {
-    case "confirmed":
+    case "confirmed": {
+      // Deterministic refutation guard: a confirmed verdict must carry
+      // marker_reflected=true AND control_reflected=false, or a file-read
+      // proof. A verdict that claims confirmed without that evidence is not
+      // confirmed.
+      const ref = refuteVerdictShape(verdict as Parameters<typeof refuteVerdictShape>[0]);
+      if (ref.refuted) {
+        if ("control_reflected" in verdict && verdict.control_reflected === true) {
+          return rejectFinding(f, "false_positive", `refuted: ${ref.reasons.join(", ")} — ${verdict.reason}`, ev);
+        }
+        return {
+          ...f,
+          validation: { performed: true, status: "unconfirmed", negative_control: negativeControlClean(verdict), baseline: true },
+          remediation: { ...f.remediation, note: `refuted: ${ref.reasons.join(", ")} — ${verdict.reason}` },
+          timestamps: { ...f.timestamps, updated: new Date().toISOString() },
+        };
+      }
+      if (ev.length === 0) {
+        return {
+          ...f,
+          validation: { performed: true, status: "unconfirmed", negative_control: negativeControlClean(verdict), baseline: true },
+          remediation: { ...f.remediation, note: `refuted: no evidence attached — cannot confirm without evidence (${verdict.reason})` },
+          timestamps: { ...f.timestamps, updated: new Date().toISOString() },
+        };
+      }
       return confirmFinding(f, {
-        evidence: verdict.evidence,
+        evidence: ev,
         negative_control: true,
         baseline: true,
       });
+    }
     case "false_positive":
-      return rejectFinding(f, "false_positive", verdict.reason, verdict.evidence);
+      return rejectFinding(f, "false_positive", verdict.reason, ev);
     case "blocked":
-      return rejectFinding(f, "blocked", verdict.reason, verdict.evidence);
+      return rejectFinding(f, "blocked", verdict.reason, ev);
     case "unconfirmed":
     case "likely":
     default: {
       // Not enough to confirm; keep the hypothesis alive with validation metadata.
       return {
         ...f,
-        validation: { performed: true, status: verdict.status === "likely" ? "likely" : "unconfirmed", negative_control: verdict.control_reflected === false, baseline: true },
+        validation: { performed: true, status: verdict.status === "likely" ? "likely" : "unconfirmed", negative_control: negativeControlClean(verdict), baseline: true },
         remediation: { ...f.remediation, note: verdict.reason },
         timestamps: { ...f.timestamps, updated: new Date().toISOString() },
       };

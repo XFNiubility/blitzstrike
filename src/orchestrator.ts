@@ -6,6 +6,7 @@
  * orchestration works everywhere MCP works.
  */
 import { readFileSync, existsSync, statSync } from "node:fs";
+import { safeFetch } from "./safefetch.js";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { iterSourceFiles, scanFile } from "./scanner.js";
@@ -91,6 +92,8 @@ export function classifyTarget(target: string): { kind: "source" | "live"; targe
 }
 
 import { makeEvidence } from "./evidence.js";
+import { createObligation } from "./obligations.js";
+import { loadCheckpoint, saveCheckpoint } from "./checkpoint.js";
 import { buildPlan, computeGuidance, stateDefinition, type EngagementState } from "./orchestration.js";
 import { reportMarkdown, reportJson, saveReport, type ReportSummary } from "./report.js";
 import { toSarif, sarifLevel } from "./sarif.js";
@@ -534,6 +537,7 @@ async function runDeterministicChecks(url: string): Promise<Finding[]> {
   if (home) {
     const missing = SECURITY_HEADERS.filter(([h]) => !home.headers[h]).map(([, n]) => n);
     if (missing.length) {
+      const headerText = Object.entries(home.headers).map(([k, v]) => `${k}: ${v}`).join("\n");
       findings.push(makeFinding({
         title: `Missing security headers: ${missing.join(", ")}`,
         target: { type: "web", host: url, endpoint: "/" },
@@ -545,6 +549,7 @@ async function runDeterministicChecks(url: string): Promise<Finding[]> {
         chainId: "missing_security_headers",
         chainName: "Missing security headers",
         status: "hypothesis",
+        evidence: [{ type: "response", description: `HTTP ${home.status} response headers from ${base} (missing: ${missing.join(", ")})`, content: headerText.slice(0, 4000) }],
       }));
     }
   }
@@ -556,15 +561,17 @@ async function runDeterministicChecks(url: string): Promise<Finding[]> {
     Promise.all(OPEN_REDIRECT_PARAMS.map(async (p) => {
       const r = await httpGet(`${base}${sep}${p}=${encodeURIComponent(`https://${EVIL_HOST}`)}`);
       const loc = r?.headers["location"] ?? "";
-      return { p, hit: !!r && r.status >= 300 && r.status < 400 && loc.includes(EVIL_HOST) };
+      return { p, hit: !!r && r.status >= 300 && r.status < 400 && loc.includes(EVIL_HOST), status: r?.status ?? 0, loc };
     })),
     Promise.all(PATH_PARAMS.map(async (p) => {
       const r = await httpGet(`${base}${sep}${p}=${encodeURIComponent("../../../../../../etc/passwd")}`);
-      return { p, hit: !!r && r.body.includes("root:") };
+      const body = r?.body ?? "";
+      const idx = body.indexOf("root:");
+      return { p, hit: !!r && body.includes("root:"), status: r?.status ?? 0, snippet: idx >= 0 ? body.slice(Math.max(0, idx - 60), idx + 120) : "" };
     })),
   ]);
 
-  for (const { p, hit } of redirectRes) {
+  for (const { p, hit, status, loc } of redirectRes) {
     if (!hit) continue;
     findings.push(makeFinding({
       title: `Open redirect via parameter '${p}'`,
@@ -577,9 +584,10 @@ async function runDeterministicChecks(url: string): Promise<Finding[]> {
       chainId: "open_redirect",
       chainName: "Open redirect",
       status: "hypothesis",
+      evidence: [{ type: "response", description: `HTTP ${status} Location: ${loc} for ${base}${sep}${p}=https://${EVIL_HOST}`, content: `HTTP ${status}\nlocation: ${loc}` }],
     }));
   }
-  for (const { p, hit } of traversalRes) {
+  for (const { p, hit, status, snippet } of traversalRes) {
     if (!hit) continue;
     findings.push(makeFinding({
       title: `Path traversal via parameter '${p}'`,
@@ -592,6 +600,7 @@ async function runDeterministicChecks(url: string): Promise<Finding[]> {
       chainId: "path_traversal",
       chainName: "Path traversal / LFI",
       status: "hypothesis",
+      evidence: [{ type: "response", description: `HTTP ${status} response to ${base}${sep}${p}=../../../../../../etc/passwd contains passwd content`, content: snippet || "root:" }],
     }));
   }
 
@@ -760,6 +769,7 @@ function sinkToFinding(sink: SinkHit, url: string): Finding | null {
     chainId: conf.chainId,
     chainName: conf.chainName,
     status: "hypothesis",
+    evidence: [{ type: "source_location", description: `Leaked ${sink.label} at line ${sink.line} of the response`, content: `line ${sink.line}: ${sink.snippet}` }],
   });
 }
 
@@ -932,29 +942,81 @@ async function runAdvancedChecks(url: string): Promise<Finding[]> {
   return [...results.filter((f): f is Finding => f !== null), ...sinkFindings];
 }
 
-export async function runLiveEngagement(url: string, scope = "", mode = "bug-bounty"): Promise<Record<string, unknown>> {
+export async function runLiveEngagement(
+  url: string,
+  scope = "",
+  mode = "bug-bounty",
+  opts: { resume?: boolean } = {},
+): Promise<Record<string, unknown>> {
   const report: Record<string, unknown> = { banner: engagementBanner(url, mode), target: url, mode, findings: [], scope: null, status: "" };
 
   // Record the scope classification (intel for the report) — it does NOT gate.
   const sc = scopeCheck(url, scope, mode);
   report.scope = sc;
 
-  // 1) Full autonomous recon — fingerprint, WAF, tech, crawl, subdomains, API discovery, intel.
-  //    This is the deterministic recon phase: no LLM babysitting, one call maps the whole surface.
-  const recon = await liveRecon(url);
+  // 0) Resume: a fresh checkpoint for this (target, scope) lets the engagement continue
+  //    instead of re-running recon/sweep (client disconnect, context compaction, restart).
+  //    `resume:false` forces a fresh run; a generated report closes the checkpoint.
+  const resumeEnabled = opts.resume !== false;
+  const ck = resumeEnabled ? loadCheckpoint(url, scope, { mode }) : null;
+  let resumedPhase: "recon" | "scanned" | null = null;
+  let cpId: string | null = null;
+  let cpCreated: string | undefined;
+  let recon: Awaited<ReturnType<typeof liveRecon>>;
+  let findings: Finding[];
+  let tested: Array<Record<string, unknown>>;
+
+  if (ck && ck.phase === "scanned" && ck.recon) {
+    // Full reuse: recon + sweep results are on disk (obligations are idempotent).
+    recon = ck.recon as unknown as Awaited<ReturnType<typeof liveRecon>>;
+    findings = ck.findings as Finding[];
+    tested = (ck.tested ?? []) as Array<Record<string, unknown>>;
+    resumedPhase = "scanned";
+    cpId = ck.id;
+    cpCreated = ck.created_at;
+  } else {
+    // 1) Full autonomous recon — fingerprint, WAF, tech, crawl, subdomains, API discovery, intel.
+    //    This is the deterministic recon phase: no LLM babysitting, one call maps the whole surface.
+    if (ck && ck.recon) {
+      recon = ck.recon as unknown as Awaited<ReturnType<typeof liveRecon>>;
+      resumedPhase = "recon";
+      cpId = ck.id;
+      cpCreated = ck.created_at;
+    } else {
+      recon = await liveRecon(url);
+      const first = saveCheckpoint({
+        target: url,
+        scope,
+        mode,
+        kind: "live",
+        phase: "recon",
+        recon: recon as unknown as Record<string, unknown>,
+        findings: [],
+      });
+      cpId = first.id;
+      cpCreated = first.created_at;
+    }
+    findings = [];
+    tested = [];
+  }
+
   report.recon = {
     fingerprint: recon.fingerprint,
     waf: recon.waf,
     tech: recon.tech,
     versions: recon.versions,
+    suggested_cves: recon.suggested_cves,
+    suggested_surfaces: recon.suggested_surfaces,
     crawl: recon.crawl,
     params: recon.params,
     subdomains: recon.subdomains,
     dns_findings: recon.dns_findings,
     wayback_urls: recon.wayback_urls,
     api_endpoints: recon.api_endpoints,
+    target_health: recon.target_health,
     open_ports: recon.open_ports,
     intel: recon.intel,
+    source_leak: recon.source_leak,
     next_steps: recon.next_steps,
   };
 
@@ -962,35 +1024,47 @@ export async function runLiveEngagement(url: string, scope = "", mode = "bug-bou
   //    control. ONLY a CONFIRMED reflection is a finding; a param that did not
   //    reflect the marker is recorded as "tested" (negative), NOT as a finding.
   //    All 9 params run in PARALLEL (independent strike_verify calls).
-  const sweepResults = await Promise.all(LIVE_SWEEP_PARAMS.map(async (param) => ({ param, verdict: await strikeVerify({ url, param }) })));
-  const findings: Finding[] = [];
-  const tested: Array<Record<string, unknown>> = [];
-  for (const { param, verdict } of sweepResults) {
-    if (verdict.status === "confirmed" || verdict.status === "likely") {
-      const finding = makeFinding({
-        title: `Reflected input in parameter '${param}'`,
-        target: { type: "web", host: url, endpoint: `?${param}=` },
-        severity: "medium",
-        cwe: "CWE-79",
-        cweName: "Cross-site Scripting",
-        source: { type: "request_parameter", name: param },
-        sink: { type: "reflected_input", symbol: param },
-        chainId: "reflected_input",
-        chainName: "Reflected input",
-        status: "hypothesis",
-      });
-      findings.push(resolveFinding(finding, verdict));
-    } else {
-      tested.push({ param, status: verdict.status, reason: verdict.reason });
+  //    Skipped entirely when the checkpoint already holds the scanned state.
+  if (resumedPhase !== "scanned") {
+    const sweepResults = await Promise.all(LIVE_SWEEP_PARAMS.map(async (param) => ({ param, verdict: await strikeVerify({ url, param }) })));
+    for (const { param, verdict } of sweepResults) {
+      if (verdict.status === "confirmed" || verdict.status === "likely") {
+        const finding = makeFinding({
+          title: `Reflected input in parameter '${param}'`,
+          target: { type: "web", host: url, endpoint: `?${param}=` },
+          severity: "medium",
+          cwe: "CWE-79",
+          cweName: "Cross-site Scripting",
+          source: { type: "request_parameter", name: param },
+          sink: { type: "reflected_input", symbol: param },
+          chainId: "reflected_input",
+          chainName: "Reflected input",
+          status: "hypothesis",
+        });
+        findings.push(resolveFinding(finding, verdict));
+      } else {
+        tested.push({ param, status: verdict.status, reason: verdict.reason });
+      }
     }
-  }
 
-  // 3+4) Deterministic + advanced checks run in PARALLEL (independent request trees).
-  const [detFindings, advFindings] = await Promise.all([
-    runDeterministicChecks(url),
-    runAdvancedChecks(url),
-  ]);
-  findings.push(...detFindings, ...advFindings);
+    // 3+4) Deterministic + advanced checks run in PARALLEL (independent request trees).
+    const [detFindings, advFindings] = await Promise.all([
+      runDeterministicChecks(url),
+      runAdvancedChecks(url),
+    ]);
+    findings.push(...detFindings, ...advFindings);
+    cpId = saveCheckpoint({
+      target: url,
+      scope,
+      mode,
+      kind: "live",
+      phase: "scanned",
+      ...(cpCreated ? { created_at: cpCreated } : {}),
+      recon: recon as unknown as Record<string, unknown>,
+      findings: findings as unknown[],
+      tested,
+    }).id;
+  }
 
   report.findings = findings.map((f) => ({
     id: f.id,
@@ -1086,6 +1160,7 @@ export async function runAutonomous(
   scope = "",
   mode = "bug-bounty",
   maxPasses = 3,
+  opts: { resume?: boolean } = {},
 ): Promise<Record<string, unknown>> {
   const cls = classifyTarget(target);
   const chains = loadChains();
@@ -1094,7 +1169,7 @@ export async function runAutonomous(
 
   // Pass 1 — surface pipeline (recon + sweep + deterministic checks / triage).
   const r1 = cls.kind === "live"
-    ? await runLiveEngagement(cls.target, scope, mode)
+    ? await runLiveEngagement(cls.target, scope, mode, opts)
     : runEngagement(cls.target, scope, mode, 2000, true);
   const rawFindings = (Array.isArray(r1.findings) ? r1.findings : []) as Array<Record<string, unknown>>;
   passes.push({ pass: 1, phase: "surface", findings: rawFindings.length });
@@ -1157,19 +1232,41 @@ export async function runAutonomous(
     break; // a single deterministic deepen pass — deeper per-finding work is the LLM's, guided by next_steps
   }
 
-  const termination = passes.length >= maxPasses ? "max_passes" : "no_new_signal";
+  // Fingerprint CVE leads from the recon pass — these are NOT findings (a
+  // version match is a hypothesis), but they are the highest-value next actions:
+  // each carries the exact cve_verify call to run.
+  const recon = (r1 as { recon?: Record<string, unknown> }).recon ?? {};
+  const rawCves = Array.isArray(recon.suggested_cves) ? (recon.suggested_cves as Array<Record<string, unknown>>) : [];
+  const verificationTargets = rawCves.slice(0, 8).map((c) => ({
+    cve: String(c.cve ?? ""),
+    product: String(c.product ?? ""),
+    name: String(c.name ?? ""),
+    severity: String(c.severity ?? "unknown"),
+    confidence: "fingerprint-only",
+    tool: "cve_verify",
+    arguments: { cve: String(c.cve ?? ""), target: cls.target },
+    then: "if VERIFIED → strike_resolve/chain the finding; if UNVERIFIED → move to the next lead",
+  }));
+  const openLeads = verificationTargets.length + escalated.filter((f) => !f.verified).length;
+  const termination = passes.length >= maxPasses ? "max_passes" : openLeads > 0 ? "awaiting_verification" : "no_new_signal";
   return {
     target: cls.target,
     kind: cls.kind,
+    status: "DETECTED",
     mode,
     termination,
     passes,
     findings: escalated,
+    verification_targets: verificationTargets,
+    resumed: (r1 as { resumed?: unknown }).resumed ?? null,
+    recon,
     report: r1.report ?? null,
     note:
       "Autonomous orchestrator: surface pass + escalation chain attached AND executed. " +
       "Each finding carries its chain (name/severity/prerequisites), ordered next_steps, and " +
       "escalation.executed — the deterministic steps (verify/crack/scan/catalog tool) have already " +
-      "run in the pipeline. Only 'deferred' steps (manual/external tools) remain for the LLM.",
+      "run in the pipeline. status=DETECTED means the engagement is NOT complete: verify every " +
+      "verification_targets entry with cve_verify (a version match is a hypothesis, never a finding), " +
+      "then verify the remaining findings with strike_verify and run generate_report.",
   };
 }

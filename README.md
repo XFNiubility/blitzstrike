@@ -157,6 +157,7 @@ blitzstrike version           # print version
 | Security tools catalog | 63/130 installed, 67 on-demand |
 | FOFA credentials | OK / WARN + fix |
 | Data layers (chains + tools-catalog) | present / missing |
+| State directory permissions | OK / WARN + `chmod 700` fix when `$BLITZSTRIKE_HOME` is group/world-accessible |
 
 Each issue carries a `fix:` line — no guessing.
 

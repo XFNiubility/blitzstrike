@@ -7,6 +7,7 @@
  *               run_engagement, list_chains, fofa_search, nvd_lookup)
  */
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { safeFetch } from "./safefetch.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { z } from "zod";
 import { readFileSync } from "node:fs";
@@ -92,6 +93,21 @@ import {
 } from "./intel.js";
 import { activeScan } from "./active.js";
 import { startEngagement as _startEngagement, setPhase as _setPhase, trackHypothesis as _trackHypothesis, engagementStatus as _engagementStatus } from "./engagement.js";
+import { startCampaign as _startCampaign, finalizeCampaign as _finalizeCampaign, noteAgent as _noteAgent, noteAsset as _noteAsset, setLaunchRestrictions as _setLaunchRestrictions, getCoverageSignals as _getCoverageSignals, coverageFloorCheck as _coverageFloorCheck, verifyCoverageDigest as _verifyCoverageDigest, resetCoverage as _resetCoverage } from "./coverage-signals.js";
+import { instrumentServer } from "./tool-runtime.js";
+import { toolSearch as _toolSearch, toolHelp as _toolHelp } from "./tool-catalog.js";
+import { budgetStatus as _budgetStatus, setBudget as _setBudget, resetBudget as _resetBudget } from "./budget.js";
+import { journalStatus as _journalStatus, journalList as _journalList, journalClear as _journalClear, journalReset as _journalReset } from "./action-journal.js";
+import { auditVerify as _auditVerify } from "./audit.js";
+import { findPersonalData as _findPersonalData } from "./piiscan.js";
+import { findSecrets as _findSecrets } from "./secretscan.js";
+import { refuteCheck as _refuteCheck } from "./refute.js";
+import { replayVerify as _replayVerify } from "./replay.js";
+import { mcpAudit as _mcpAudit, mcpAuditFindings as _mcpAuditFindings } from "./mcp-audit.js";
+import { exposureScore as _exposureScore } from "./exposure-score.js";
+import { attackPathReport as _attackPathReport } from "./attack-path.js";
+import { frameworkAssessment as _frameworkAssessment } from "./framework-assessment.js";
+import { retestVerdicts as _retestVerdicts } from "./retest.js";
 import { analyzeChangedFiles as _analyzeChangedFiles } from "./incremental.js";
 import { makeFinding, transition as _transition, canTransition as _canTransition, LIFECYCLE_TRANSITIONS as _LIFECYCLE, computeConfidence as _computeConfidence, confidenceLevel as _confidenceLevel, setConfidenceWeights as _setConfidenceWeights, getConfidenceWeights as _getConfidenceWeights, attachEvidence as _attachEvidence, retestFinding as _retestFinding, type FindingStatus, type FindingTarget, type Severity, type Finding } from "./finding.js";
 import { makeEvidence as _makeEvidence, redactSecrets as _redactSecrets, evidenceRoles as _evidenceRoles, type EvidenceType, type EvidenceRole } from "./evidence.js";
@@ -172,6 +188,7 @@ import { runEnterpriseBenchmark } from "./enterprise-benchmark.js";
 import { coverageMatrix } from "./coverage.js";
 import { checkLatestVersion } from "./update.js";
 import { VERSION } from "./version.js";
+import { INSTRUCTIONS } from "./instructions.js";
 
 export function createServer(): McpServer {
   const server = new McpServer(
@@ -216,6 +233,10 @@ export function createServer(): McpServer {
         "EXTERNAL MCP SERVERS (verified, connect them — NOT one-shot CLIs): chrome-devtools-mcp (29 tools: list_network_requests/get_network_request for raw HTTP interception, list_console_messages for JS errors + DOM-XSS, evaluate_script to run JS, take_screenshot) -> stdio chrome-devtools-mcp --headless --chromeArg=--no-sandbox --chromeArg=--disable-gpu (as root/container this is MANDATORY or the browser crashes; add --proxyServer http://127.0.0.1:8080 to route through Burp, --acceptInsecureCerts for bad TLS). burp-suite-mcp (proxy history + active scan + repeater) -> NOT npm: build the JAR (git clone https://github.com/PortSwigger/mcp-server.git && cd mcp-server && ./gradlew embedProxyJar), load it in Burp Extensions, then connect the client to http://127.0.0.1:9876 (SSE) or the stdio proxy java -jar mcp-proxy-all.jar --sse-url http://127.0.0.1:9876.",
     },
   );
+
+  // Server-side runtime: every tool call is counted on the active campaign,
+  // budgeted, journal-gated (actionful tools) and catalogued for tool_search.
+  instrumentServer(server);
 
   // ---- BLITZ ----
   server.registerTool(
@@ -352,7 +373,7 @@ export function createServer(): McpServer {
     {
       title: "STRIKE live verification",
       description:
-        "STRIKE: live HTTP verification with marker + negative control + baseline. Verdict: confirmed (marker reflected, control NOT) / false_positive (both reflected) / unconfirmed (marker not reflected) / blocked. Returns redacted SHA-256-tagged evidence. " +
+        "STRIKE: live HTTP verification with marker + negative control + baseline. Marker matching tolerates case, separator and invisible-character rewrites (NFKC), so a WAF-transformed reflection still counts. Verdict: confirmed (marker reflected, control NOT) / false_positive (both reflected) / unconfirmed (marker not reflected) / blocked. Returns redacted SHA-256-tagged evidence; response_leaks lists checksum-valid PII and credential-like values found in the responses (masked). " +
         "USE WHEN: you have a hypothesis and need to prove (or refute) it live. " +
         "NEXT: feed the verdict to strike_resolve to advance the finding's lifecycle.",
       inputSchema: {
@@ -615,24 +636,27 @@ export function createServer(): McpServer {
         mode: z.string().optional().describe("Engagement mode"),
         max_files: z.number().int().optional().describe("Max files (default 2000)"),
         remember: z.boolean().optional().describe("Auto-capture matched chains to memory (default true)"),
+        resume: z.boolean().optional().describe("Resume this target from its checkpoint when one is fresh (default true) — reuses recon/sweep instead of re-running; pass false for a fresh run"),
       },
     },
-    async ({ target, scope, mode, max_files, remember }) => {
+    async ({ target, scope, mode, max_files, remember, resume }) => {
       // Auto-classify: source path on disk -> static pipeline; live host ->
       // autonomous marker sweep. Scheme-less domains/IPs get https:// prepended.
       const cls = classifyTarget(target);
       const r = cls.kind === "live"
-        ? await runLiveEngagement(cls.target, scope ?? "", mode ?? "bug-bounty")
+        ? await runLiveEngagement(cls.target, scope ?? "", mode ?? "bug-bounty", { resume: resume ?? true })
         : runEngagement(cls.target, scope ?? "", mode ?? "bug-bounty", max_files ?? 2000, remember ?? true);
       // Surface the "orchestrator in control" banner as a standalone text block
       // (first), so it visibly appears in the client terminal rather than being
       // buried inside the JSON result.
       const banner = typeof r.banner === "string" ? r.banner : "";
       const planText = Array.isArray(r.plan) && r.plan.length ? `\n\nplan:\n${formatPlanChecklist(r.plan)}` : "";
+      const resumedInfo = r.resumed as { from_checkpoint?: boolean; phase?: string | null } | undefined;
+      const resumedTag = resumedInfo?.from_checkpoint ? `, resumed_from=${resumedInfo.phase ?? "checkpoint"}` : "";
       const statusLine =
         r.status === "BLOCKED"
           ? `✋ BLOCKED — ${r.reason ?? "scope required"}`
-          : `→ ${Array.isArray(r.findings) ? r.findings.length : 0} finding(s), status=${r.status ?? "COMPLETE"}`;
+          : `→ ${Array.isArray(r.findings) ? r.findings.length : 0} finding(s), status=${r.status ?? "COMPLETE"}${resumedTag}`;
       return {
         content: [
           { type: "text", text: banner ? `${banner}${planText}\n\n${statusLine}` : statusLine },
@@ -653,12 +677,19 @@ export function createServer(): McpServer {
         scope: z.string().optional().describe("Scope (for URL targets)"),
         mode: z.string().optional().describe("Engagement mode"),
         max_passes: z.number().int().min(1).max(5).optional().describe("Max deepen passes (default 3)"),
+        resume: z.boolean().optional().describe("Resume this target from its checkpoint when one is fresh (default true) — pass false for a fresh run"),
       },
     },
-    async ({ target, scope, mode, max_passes }) => {
-      const r = await runAutonomous(target, scope ?? "", mode ?? "bug-bounty", max_passes ?? 3);
+    async ({ target, scope, mode, max_passes, resume }) => {
+      const r = await runAutonomous(target, scope ?? "", mode ?? "bug-bounty", max_passes ?? 3, { resume: resume ?? true });
       const banner = typeof r.banner === "string" ? r.banner : "";
-      const statusLine = `→ ${Array.isArray(r.findings) ? r.findings.length : 0} finding(s), termination=${r.termination ?? "complete"}`;
+      const leads = Array.isArray(r.verification_targets) ? r.verification_targets.length : 0;
+      const aResumed = r.resumed as { from_checkpoint?: boolean; phase?: string | null } | undefined;
+      const statusLine =
+        `→ ${Array.isArray(r.findings) ? r.findings.length : 0} finding(s), ${leads} CVE lead(s) to verify, ` +
+        `status=${String(r.status ?? "detected")}, termination=${String(r.termination ?? "awaiting_verification")}` +
+        (aResumed?.from_checkpoint ? `, resumed_from=${aResumed.phase ?? "checkpoint"}` : "") +
+        (leads > 0 ? `\nNOT complete — run cve_verify on each verification_targets entry (a version match is a hypothesis, never a finding), then verify findings and generate_report.` : "");
       return {
         content: [
           { type: "text", text: banner ? `${banner}\n\n${statusLine}` : statusLine },
@@ -2700,10 +2731,19 @@ export function createServer(): McpServer {
       inputSchema: {
         target: z.string().describe("The target (source path or live URL)."),
         kind: z.enum(["source", "live"]).optional().describe("source path or live URL. Defaults to source."),
+        campaign_kind: z.enum(["full", "retest", "short"]).optional().describe("Coverage kind for the exposure rating: full (default) / retest (not rated) / short (limited test)."),
       },
     },
-    async ({ target, kind }) => {
-      return { content: [{ type: "text", text: JSON.stringify(_startEngagement(target, kind)) }] };
+    async ({ target, kind, campaign_kind }) => {
+      const state = _startEngagement(target, kind);
+      // Server-recorded coverage signals start with the engagement: duration,
+      // tool calls, agents/assets and the launch restrictions are measured here
+      // (exposure_score is gated on them; they are never reconstructed later).
+      const coverage = _startCampaign({ target, kind: campaign_kind ?? "full" });
+      // A new engagement restarts the budget clock/counters and the action journal.
+      _resetBudget();
+      _journalReset();
+      return { content: [{ type: "text", text: JSON.stringify({ ...state, coverage_signals: coverage, budget: _budgetStatus() }) }] };
     },
   );
 
@@ -2801,7 +2841,232 @@ export function createServer(): McpServer {
     },
   );
 
+  server.registerTool(
+    "coverage_signals",
+    {
+      title: "Coverage signals — server-recorded engagement activity",
+      description:
+        "COVERAGE: read (or feed) the SERVER-RECORDED coverage signals the exposure score is gated on — campaign kind (full/retest/short), server clock (started/finalized/measured duration), tool calls counted by the server, agents/assets registered, launch restrictions, and a finalize digest. These are measured, never reconstructed from findings: duration runs from engagement_start, every tool call is counted automatically, finalize happens when generate_report builds the report. Actions: status (default), start, note (agent/asset), restrictions (severity_filter/exclude/noise), finalize, reset. Returns the signals + the coverage-floor check.",
+      inputSchema: {
+        action: z.enum(["status", "start", "note", "restrictions", "finalize", "reset"]).optional().describe("status (default) / start / note / restrictions / finalize / reset"),
+        target: z.string().optional().describe("Target (start)"),
+        kind: z.enum(["full", "retest", "short"]).optional().describe("Campaign kind (start): full (default) / retest (not rated) / short (limited test)"),
+        agent: z.string().optional().describe("Agent/sub-agent name dispatched (note)"),
+        asset: z.string().optional().describe("Asset discovered/registered, e.g. host or endpoint (note)"),
+        severity_filter: z.string().optional().describe("Severity filter applied at launch (restrictions) — anything below critical means NOT rated"),
+        exclude: z.number().int().optional().describe("Number of attack classes excluded at launch (restrictions)"),
+        noise: z.string().optional().describe("Noise level at launch (restrictions) — 'stealth' means limited test"),
+      },
+    },
+    async ({ action, target, kind, agent, asset, severity_filter, exclude, noise }) => {
+      const act = action ?? "status";
+      let error: string | undefined;
+      if (act === "start") {
+        if (!target) error = "target is required for action=start";
+        else _startCampaign({ target, kind });
+      } else if (act === "note") {
+        if (agent) _noteAgent(agent);
+        if (asset) _noteAsset(asset);
+      } else if (act === "restrictions") {
+        const patch: { severity?: string; exclude?: number; noise?: string } = {};
+        if (severity_filter !== undefined) patch.severity = severity_filter;
+        if (exclude !== undefined) patch.exclude = exclude;
+        if (noise !== undefined) patch.noise = noise;
+        _setLaunchRestrictions(patch);
+      } else if (act === "finalize") {
+        _finalizeCampaign();
+      } else if (act === "reset") {
+        _resetCoverage();
+      }
+      const signals = _getCoverageSignals();
+      return {
+        content: [{
+          type: "text",
+          text: JSON.stringify({
+            ...(error ? { error } : {}),
+            action: act,
+            signals,
+            floors: _coverageFloorCheck(signals),
+            digest_ok: signals ? _verifyCoverageDigest(signals) : null,
+            budget: _budgetStatus(),
+            journal: _journalStatus(),
+            note: "Server-recorded: duration starts at engagement_start, tool calls are counted by the instrumented MCP server, finalize happens in generate_report. Feed the agents/assets you dispatched with action=note so the coverage floor can be met.",
+          }),
+        }],
+      };
+    },
+  );
+
+  server.registerTool(
+    "tool_search",
+    {
+      title: "Tool search — compact catalog of this server's own tools",
+      description:
+        "CATALOG: search the tools this server exposes (BM25 + synonyms + trigram) and get a compact signature per hit — name(args)->... with a risk tag (read_only / active / state_changing) and a one-line summary, so you can pick the right tool without reading every long description. Pass '*' to list every signature. Follow with tool_help(name) for the full description + parameter docs.",
+      inputSchema: {
+        query: z.string().describe("What you want to do ('sql injection verify', 'report', 'wordpress playbook') or '*' to list all signatures"),
+        k: z.number().int().min(1).max(50).optional().describe("Max matches (default 8)"),
+      },
+    },
+    async ({ query, k }) => {
+      return { content: [{ type: "text", text: JSON.stringify(_toolSearch(query, k ?? 8)) }] };
+    },
+  );
+
+  server.registerTool(
+    "tool_help",
+    {
+      title: "Tool help — full description + parameter docs for one tool",
+      description:
+        "CATALOG: return the full description, compact signature, action class + risk, and per-parameter docs for ONE tool by name (use tool_search to find the name). Long descriptions live here in compact mode (BLITZ_COMPACT_TOOLS=1).",
+      inputSchema: {
+        name: z.string().describe("Exact tool name (e.g. exposure_score)"),
+      },
+    },
+    async ({ name }) => {
+      return { content: [{ type: "text", text: JSON.stringify(_toolHelp(name)) }] };
+    },
+  );
+
+  server.registerTool(
+    "budget",
+    {
+      title: "Engagement budget — hard caps on tool calls / wall clock / result size",
+      description:
+        "BUDGET: read or set the engagement budget the server enforces: max_tool_calls (meta helpers are exempt), max_wallclock_sec (measured from engagement_start), max_result_chars (a single tool result above this is refused). 0 = unlimited. Defaults: BLITZ_BUDGET_TOOL_CALLS / BLITZ_BUDGET_WALLCLOCK_SEC / BLITZ_BUDGET_RESULT_CHARS. Actions: status (default) / set / reset. Over-limit calls are blocked with {blocked:true, code:'BUDGET_EXCEEDED'} BEFORE the handler runs.",
+      inputSchema: {
+        action: z.enum(["status", "set", "reset"]).optional().describe("status (default) / set / reset"),
+        max_tool_calls: z.number().int().min(0).optional().describe("Max non-exempt tool calls for this engagement (0 = unlimited)"),
+        max_wallclock_sec: z.number().int().min(0).optional().describe("Max seconds since engagement_start (0 = unlimited)"),
+        max_result_chars: z.number().int().min(0).optional().describe("Max chars a single tool result may have (0 = unlimited)"),
+      },
+    },
+    async ({ action, max_tool_calls, max_wallclock_sec, max_result_chars }) => {
+      const act = action ?? "status";
+      if (act === "reset") _resetBudget();
+      else if (act === "set") _setBudget({ max_tool_calls, max_wallclock_sec, max_result_chars });
+      return { content: [{ type: "text", text: JSON.stringify({ action: act, budget: _budgetStatus() }) }] };
+    },
+  );
+
+  server.registerTool(
+    "journal",
+    {
+      title: "Action journal — 'do not double-tap' record for state-changing tools",
+      description:
+        "JOURNAL: read or clear the action journal that gates state-changing tools (exploit / write / credential_use …). An identical call (same tool + same args) inside the window (BLITZ_JOURNAL_TTL_SEC, default 120s) is blocked with DUPLICATE_ACTION — or ACTION_OUTCOME_UNKNOWN when a timeout left the outcome uncertain — BEFORE the handler runs. Actions: status (default) / list / clear (pass key for one entry, omit for all) — clear is the deliberate retry path. Disable with BLITZ_JOURNAL=0.",
+      inputSchema: {
+        action: z.enum(["status", "list", "clear"]).optional().describe("status (default) / list / clear"),
+        key: z.string().optional().describe("Journal key to clear (omit to clear everything)"),
+        limit: z.number().int().min(1).max(200).optional().describe("Max entries for action=list (default 50)"),
+      },
+    },
+    async ({ action, key, limit }) => {
+      const act = action ?? "status";
+      if (act === "clear") {
+        const cleared = _journalClear(key);
+        return { content: [{ type: "text", text: JSON.stringify({ action: act, ...cleared, status: _journalStatus() }) }] };
+      }
+      if (act === "list") {
+        return { content: [{ type: "text", text: JSON.stringify({ action: act, entries: _journalList(limit ?? 50) }) }] };
+      }
+      return { content: [{ type: "text", text: JSON.stringify({ action: act, status: _journalStatus() }) }] };
+    },
+  );
+
+  server.registerTool(
+    "audit_verify",
+    {
+      title: "Audit log integrity — verify the hash chain",
+      description:
+        "AUDIT: verify the tamper-evident hash chain of the local audit log ($BLITZSTRIKE_HOME/audit.jsonl). Each record stores prev_hash + hash = sha256(prev + fields); editing or deleting any record breaks the chain. Returns {ok, total, chained, legacy, first_bad_line, error?} — ok:false names the first corrupted line. Use before generating a report or when you need to prove the audit trail was not altered.",
+      inputSchema: {},
+    },
+    async () => {
+      return { content: [{ type: "text", text: JSON.stringify(_auditVerify()) }] };
+    },
+  );
+
   // --- ORCHESTRATION OPS (planning / delegation / worktree / watchdog / prune) ---
+
+  server.registerTool(
+    "exposure_score",
+    {
+      title: "Exposure score — deterministic campaign rating (0-100, grade A-E)",
+      description:
+        "SCORE: compute the deterministic exposure rating from the findings + the server-recorded coverage signals. First a STATUS gate (not_rated / limited / rated: campaign completed, coverage signals present, not a retest, no severity filter, floors met), then a penalty per asset × weakness class (severity weight × proof factor, bounded increment for extra distinct weaknesses, bounded class spread), caps by the worst evidence still open, a grade A-E, top classes, next_cap_level (what holds the rating and what would move it) and the coverage summary. Pass findings (JSON array); coverage defaults to the active campaign's coverage_signals. It is NOT a security level: 100 means no weakness was found in the tested scope, never a proof of absence.",
+      inputSchema: {
+        findings: z.string().describe("JSON array of Finding objects (from finding_create / run_engagement)"),
+        coverage: z.string().optional().describe("Optional JSON coverage signals (defaults to the active campaign's coverage_signals)"),
+      },
+    },
+    async ({ findings, coverage }) => {
+      let list: unknown;
+      try { list = JSON.parse(findings); } catch { return { content: [{ type: "text", text: JSON.stringify({ error: "invalid findings JSON" }) }] }; }
+      let cov: unknown = _getCoverageSignals();
+      if (coverage) { try { cov = JSON.parse(coverage); } catch { return { content: [{ type: "text", text: JSON.stringify({ error: "invalid coverage JSON" }) }] }; } }
+      const input = { findings: Array.isArray(list) ? list : [], coverage: cov } as Parameters<typeof _exposureScore>[0];
+      return { content: [{ type: "text", text: JSON.stringify(_exposureScore(input)) }] };
+    },
+  );
+
+  server.registerTool(
+    "attack_path",
+    {
+      title: "Attack paths — declared links, path qualification, fix-first ranking",
+      description:
+        "ATTACK-PATH: given the campaign's findings (JSON array; a finding may carry enabled_by=[earlier finding ids] and proof_class in observed_in_artefact/identified_live/confirmed_lab/consequence_demonstrated), validate every declared link (unknown / self / forward-in-time / cycle are REJECTED; a withdrawn producer INVALIDATES the link), assemble paths from the accepted edges and label each by its weakest step (evidence_backed when every step is qualified, else possible), then rank fix_first by how many paths a remediation interrupts (ties: severity×proof). A rejected declaration is never a path edge.",
+      inputSchema: {
+        findings: z.string().describe("JSON array of Finding objects (use finding_create's enabled_by / proof_class fields)"),
+      },
+    },
+    async ({ findings }) => {
+      let list: unknown;
+      try { list = JSON.parse(findings); } catch { return { content: [{ type: "text", text: JSON.stringify({ error: "invalid findings JSON" }) }] }; }
+      const arr = (Array.isArray(list) ? list : []) as Parameters<typeof _attackPathReport>[0];
+      return { content: [{ type: "text", text: JSON.stringify(_attackPathReport(arr)) }] };
+    },
+  );
+
+  server.registerTool(
+    "framework_assessment",
+    {
+      title: "Framework technical assessment — ISO 27001 / GDPR 32 / NIS2 21(2) / AI Act 15",
+      description:
+        "COMPLIANCE: assess every mapped control of ISO/IEC 27001:2022 Annex A, GDPR art. 32, NIS2 art. 21(2) and AI Act art. 15 from this campaign's findings + the weakness classes the campaign TESTED. Each control gets exactly one of four states: weakness_observed (a counted finding maps to it) / none_observed_in_tested_scope (no such finding AND every class the control covers was tested) / not_tested / not_technically_assessable. No percentage, no grade, no compliance statement. Pass findings (JSON) + tested_classes (JSON array of class ids, e.g. [\"xss\",\"sql_injection\"]).",
+      inputSchema: {
+        findings: z.string().describe("JSON array of Finding objects"),
+        tested_classes: z.string().optional().describe("JSON array of weakness classes the campaign tested (xss, sql_injection, ssrf, …)"),
+      },
+    },
+    async ({ findings, tested_classes }) => {
+      let list: unknown;
+      try { list = JSON.parse(findings); } catch { return { content: [{ type: "text", text: JSON.stringify({ error: "invalid findings JSON" }) }] }; }
+      let tested: string[] = [];
+      if (tested_classes) { try { const t = JSON.parse(tested_classes); tested = Array.isArray(t) ? t.map(String) : []; } catch { return { content: [{ type: "text", text: JSON.stringify({ error: "invalid tested_classes JSON" }) }] }; } }
+      const inputs = (Array.isArray(list) ? list : []) as Parameters<typeof _frameworkAssessment>[0]["findings"];
+      return { content: [{ type: "text", text: JSON.stringify(_frameworkAssessment({ findings: inputs, tested_classes: tested })) }] };
+    },
+  );
+
+  server.registerTool(
+    "retest_compare",
+    {
+      title: "Retest verdicts — compare a retest campaign against the base findings",
+      description:
+        "RETEST: compare the base campaign's findings with the retest campaign's findings (two JSON arrays). Every base finding gets one verdict — still_present / regressed (base was declared fixed) when a retest finding matches it (same CWE+location or title), or 'fixed' labelled 'Not reproduced at retest' when nothing matches; a retest finding that matches no base finding is 'new'. 'Not reproduced at retest' is NOT a proof of resolution (no negative control) — a new full campaign confirms it.",
+      inputSchema: {
+        base: z.string().describe("JSON array of the base campaign's findings"),
+        retest: z.string().describe("JSON array of the retest campaign's findings"),
+      },
+    },
+    async ({ base, retest }) => {
+      let b: unknown, r: unknown;
+      try { b = JSON.parse(base); r = JSON.parse(retest); } catch { return { content: [{ type: "text", text: JSON.stringify({ error: "invalid findings JSON" }) }] }; }
+      const inputs = { base: (Array.isArray(b) ? b : []) as Parameters<typeof _retestVerdicts>[0], retest: (Array.isArray(r) ? r : []) as Parameters<typeof _retestVerdicts>[1] };
+      return { content: [{ type: "text", text: JSON.stringify(_retestVerdicts(inputs.base, inputs.retest)) }] };
+    },
+  );
 
   server.registerTool(
     "plan",
@@ -3061,6 +3326,8 @@ export function createServer(): McpServer {
         source: { type: source_type, name: source_name },
         sink: { type: sink_type, symbol: sink_symbol },
         chainId: chain_id ?? null,
+        ...(proof_class ? { proofClass: proof_class } : {}),
+        ...(enabledBy?.length ? { enabledBy } : {}),
         status: "detected",
         evidence: evs as Array<{ type: EvidenceType; description: string; content?: string }>,
       });

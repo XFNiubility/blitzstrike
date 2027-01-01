@@ -303,16 +303,100 @@ export function reportMarkdown(findings: Finding[], opts: ReportOptions = {}): s
   lines.push(`- **Blitz Strike version:** ${opts.version ?? "unknown"}`);
   if (opts.include_timestamp) lines.push(`- **Generated:** ${new Date().toISOString()}`);
 
+  // 9. Exposure score — deterministic from the findings + server-recorded coverage.
+  const score = exposureScore({ findings, coverage: opts.coverage ?? null });
+  lines.push("");
+  lines.push("## 9. Exposure Score");
+  lines.push("");
+  lines.push(
+    `**Status:** ${score.status}` +
+      (score.rating !== null ? ` — **${score.rating}/100**, grade **${score.grade}**` : ""),
+  );
+  if (score.status_reasons.length) {
+    lines.push("");
+    for (const r of score.status_reasons) lines.push(`- ${r.text}`);
+  }
+  if (score.rating !== null) {
+    lines.push("");
+    lines.push(
+      `Penalty sum **${score.penalty_sum}** over ${score.counts.units} unit(s); ` +
+        `${score.counts.counted} counted finding(s), ${score.counts.excluded} excluded.`,
+    );
+    if (score.top_classes.length) {
+      lines.push("");
+      lines.push(
+        "Top weakness classes: " +
+          score.top_classes.map((c) => `**${c.weakness_class}** (${c.penalty}, ${Math.round(c.share * 100)}%)`).join(", "),
+      );
+    }
+    if (score.caps_applied.length) {
+      lines.push("");
+      lines.push("Caps applied: " + score.caps_applied.map((c) => `${c.rule} = ${c.cap}`).join(", "));
+    }
+    if (score.next_cap_level) {
+      lines.push("");
+      lines.push(score.next_cap_level.text);
+    }
+  }
+  lines.push("");
+  lines.push("_The rating covers what this campaign found in its tested scope only — not a security level, compliance statement or probability of breach; a rating of 100 means no weakness was found in the tested scope, never a proof of absence._");
+  lines.push("");
+
+  // 10. Coverage & limitations.
+  lines.push("## 10. Coverage & Limitations");
+  lines.push("");
+  if (opts.coverage) {
+    const c = opts.coverage;
+    const floors = coverageFloorsForReport(c);
+    lines.push("| Field | Value |");
+    lines.push("|-------|-------|");
+    lines.push(`| Campaign kind | ${c.campaign_kind} |`);
+    lines.push(`| Campaign status | ${c.status} |`);
+    lines.push(`| Measured duration | ${c.measured_duration_seconds ?? "n/a"} s |`);
+    lines.push(`| Agents dispatched | ${c.agents.length} |`);
+    lines.push(`| Assets registered | ${c.assets.length} |`);
+    lines.push(`| Tool calls executed | ${c.commands_executed} |`);
+    lines.push(`| Coverage floor | ${floors.met ? "met" : `NOT met — ${floors.failures.join("; ")}`} |`);
+  } else {
+    lines.push("No server-recorded coverage signals were supplied — the exposure score is **not rated**.");
+  }
+  lines.push("");
+  lines.push("**Limitations**");
+  lines.push("");
+  for (const l of REPORT_LIMITATIONS) lines.push(`- ${l}`);
+  lines.push("");
+
   return lines.join("\n") + "\n";
 }
 
+/** Inline floor check for the coverage table (kept local so report.ts stays dependency-light). */
+function coverageFloorsForReport(c: CoverageSignals): { met: boolean; failures: string[] } {
+  const failures: string[] = [];
+  if (c.status !== "completed") failures.push("campaign not completed");
+  if (c.measured_duration_seconds === null || c.measured_duration_seconds < 1800) failures.push("measured duration under 1800s");
+  if (c.agents.length < 2) failures.push("fewer than 2 agents");
+  if (c.assets.length < 1) failures.push("fewer than 1 asset");
+  if (c.commands_executed < 10) failures.push("fewer than 10 tool calls");
+  return { met: failures.length === 0, failures };
+}
+
+const REPORT_LIMITATIONS: string[] = [
+  "This report covers only the tested scope; the absence of a finding is not proof that the system is secure.",
+  "A rating of 100 means no weakness was found in the tested scope — never a proof of absence.",
+  "Severity and proof level are reported by the testing agent with evidence on file; the score normalises them but does not re-verify them.",
+  "Coverage floors are presence and volume signals, not proof that every test of a weakness class was run.",
+  "Not a compliance statement: organisational measures are not assessed by a technical test.",
+];
+
 export function reportJson(findings: Finding[], opts: ReportOptions = {}): string {
   const summary = summarize(findings);
+  const exposure = exposureScore({ findings, coverage: opts.coverage ?? null });
   const payload = {
     title: opts.title ?? "Blitz Strike — Security Assessment Report",
     scope: opts.scope ?? null,
     version: opts.version ?? null,
     summary,
+    exposure_score: exposure,
     findings,
     integrity: sha256(JSON.stringify({ summary, findings })),
   };

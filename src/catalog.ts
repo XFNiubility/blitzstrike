@@ -242,7 +242,7 @@ export function readSkill(name: string): Record<string, unknown> {
   if (!s) return { found: false, query: name };
   try {
     const text = readFileSync(join(ROOT, "skills", s.file), "utf8");
-    return { found: true, name: s.name, content: text.slice(0, 12000) };
+    return { found: true, name: s.name, content: text.slice(0, 40000) };
   } catch {
     return { found: false, query: name, error: "unreadable" };
   }

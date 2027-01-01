@@ -66,7 +66,7 @@ const PATTERNS: Pattern[] = [
 /** Scan leaked text for dangerous sinks. Returns classified hits, deduped. */
 export function scanSinks(text: string): SinkHit[] {
   if (!text || text.length < 3) return [];
-  const lines = text.split("\n");
+  const lines = stripInlineScripts(text).split("\n");
   const hits: SinkHit[] = [];
   const seen = new Set<string>();
 
@@ -95,15 +95,30 @@ export function scanSinks(text: string): SinkHit[] {
 const LEAK_SIGNATURES: RegExp[] = [
   /Traceback \(most recent call last\)/i,
   /werkzeug|jinja2\.exceptions|flask\.app/i,
-  /Django Version|Request Method:|Settings:/i,
+  // Django debug page: the version banner, not an isolated "Settings:" word
+  // (ordinary pages carry "settings:" in inline CSS/JS).
+  /Django Version:\s*\d/i,
+  /^Request Method:\s*(?:GET|POST|PUT|PATCH|DELETE|HEAD)\s*$/im,
   /Whoops, looks like something went wrong/i,
-  /(?:PHP )?(?:Fatal error|Parse error|Warning|Notice):/i,
+  // PHP errors need PHP context or the classic "... in /path/file.php on line N".
+  /PHP (?:Fatal error|Parse error|Warning|Notice):/i,
+  /(?:Fatal error|Parse error):\s[^\n]*(?:\.php\b[^\n]*on line \d+|Uncaught)/i,
+  /<b>(?:Fatal error|Warning|Notice)<\/b>:/i,
   /Stack trace:|#\d+ .*\.php\(\d+\)/i,
   /Exception in thread|at \w+\.\w+\(.*\)\s*$/m,
   /^\s+at (?:Object\.|com\.|org\.|net\.)\S+/m,
   /Interactive debugger|debug=True|__debugger__/i,
   /Error:\s.*\n\s+at\s/m,
 ];
+
+/** Blank out <script>…</script> and <style>…</style> bodies (their newlines are
+ *  kept so line numbers stay valid). Client-side JS in a page is not leaked
+ *  server-side source: a call to `requests.get(` inside an inline slider/theme
+ *  script is not an SSRF sink. */
+export function stripInlineScripts(text: string): string {
+  if (!/<script\b|<style\b/i.test(text)) return text;
+  return text.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, (block) => block.replace(/[^\n]/g, ""));
+}
 
 /** Detect whether a response body is leaking source/traceback/error detail. */
 export function detectSourceLeak(body: string): boolean {

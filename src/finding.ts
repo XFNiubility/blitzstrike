@@ -251,6 +251,10 @@ export interface MakeFindingInput {
   flow?: string[];
   chainId?: string | null;
   chainName?: string;
+  /** Declared proof class (attack-path qualification). */
+  proofClass?: string;
+  /** Ids of earlier findings whose result this finding used (declared link). */
+  enabledBy?: string[];
   status?: FindingStatus;
   /** Evidence attached at creation — a finding must never be created empty
    * when the producer already holds the observed artifact (headers, URL,
@@ -285,6 +289,8 @@ export function makeFinding(input: MakeFindingInput): Finding {
     validation: { performed: false },
     evidence: [],
     chain: { id: input.chainId ?? null, name: input.chainName },
+    ...(input.proofClass ? { proof_class: input.proofClass } : {}),
+    ...(input.enabledBy?.length ? { enabled_by: input.enabledBy } : {}),
     impact: {},
     remediation: {},
     timestamps: { created: now, updated: now },
